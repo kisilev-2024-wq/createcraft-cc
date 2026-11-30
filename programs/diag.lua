@@ -22,7 +22,7 @@ if sublevel then
     out("Mass: " .. (ok and tostring(mass) or "error: " .. tostring(mass)))
   end
 else
-  out("sublevel API: нет")
+  out("sublevel API: net")
 end
 
 local names = peripheral.getNames()
@@ -42,8 +42,8 @@ local file = fs.open("diag.log", "w")
 file.write(table.concat(lines, "\n"))
 file.close()
 
-print("Найдено периферий: " .. #names)
+print("Najdeno periferij: " .. #names)
 for _, name in ipairs(names) do
   print(" " .. name)
 end
-print("Полный отчёт: diag.log (открыть: edit diag.log)")
+print("Polnyj otchet: diag.log (otkryt: edit diag.log)")

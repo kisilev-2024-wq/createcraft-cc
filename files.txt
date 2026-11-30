@@ -1,2 +1,3 @@
-# путь_в_репозитории путь_на_компьютере
+# put_v_repozitorii put_na_kompyutere
+programs/scan.lua scan.lua
 programs/diag.lua diag.lua
