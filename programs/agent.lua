@@ -35,12 +35,16 @@ local function post(config, path, body)
     textutils.serialiseJSON(body),
     { ["Content-Type"] = "application/json", ["X-Token"] = config.token })
   if not response then
+    local code = failed and failed.getResponseCode()
     if failed then failed.close() end
+    if code == 403 then return nil, "nevernyj klyuch (403)" end
     return nil, tostring(err)
   end
   local text = response.readAll()
   response.close()
-  return textutils.unserialiseJSON(text) or {}
+  local data = textutils.unserialiseJSON(text)
+  if type(data) ~= "table" then return nil, "otvechaet ne most, proverte adres" end
+  return data
 end
 
 -- Vypolnyaet kod i sobiraet to, chto on pechataet, i to, chto vozvrashchaet.
@@ -139,7 +143,12 @@ while true do
       print("> " .. command.code:gsub("%s+", " "):sub(1, 150))
       local ok, output, result = execute(command.code, command.timeout or 30)
       local answer = { id = command.id, ok = ok, output = output, result = result }
-      local sent, sendError = post(config, "/result", answer)
+      local sent, sendError
+      for _ = 1, 3 do
+        sent, sendError = post(config, "/result", answer)
+        if sent then break end
+        sleep(2)
+      end
       if not sent then printError("Otvet ne otpravlen: " .. sendError) end
     end
   end

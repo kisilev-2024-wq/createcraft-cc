@@ -1,6 +1,7 @@
 """Мост между этим ПК и компьютером CC:Tweaked (программа agent).
 
-  python bridge.py serve              запустить мост
+  python bridge.py start              запустить мост и туннель, получить команду для игры
+  python bridge.py serve              запустить только мост
   python bridge.py token              показать ключ для игрового компьютера
   python bridge.py status             кто подключён
   python bridge.py exec "return 1+1"  выполнить Lua-код в игре
@@ -17,7 +18,10 @@ import itertools
 import json
 import os
 import queue
+import re
 import secrets
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -32,6 +36,8 @@ CONTROL_PORT = 8766
 POLL_SECONDS = 20  # меньше, чем 30-секундный тайм-аут HTTP в CC:Tweaked
 ONLINE_SECONDS = 40
 MAX_BODY = 1_000_000
+MAX_TIMEOUT = 600
+CONNECT_URL = "https://raw.githubusercontent.com/kisilev-2024-wq/createcraft-cc/main/connect.lua"
 
 
 def load_token(name):
@@ -51,6 +57,25 @@ class State:
         self.computer = None
         self.last_seen = 0.0
         self.running = False
+        self.polls = itertools.count(1)
+        self.newest_poll = 0
+
+    def next_command(self, poll):
+        """Ждёт команду. Старый запрос уступает новому и команду не забирает."""
+        deadline = time.time() + POLL_SECONDS
+        while time.time() < deadline and poll == self.newest_poll:
+            try:
+                return self.commands.get(timeout=0.2)
+            except queue.Empty:
+                pass
+        return None
+
+    def drop_commands(self):
+        while True:
+            try:
+                self.commands.get_nowait()
+            except queue.Empty:
+                return
 
     def online(self):
         return self.running or time.time() - self.last_seen < ONLINE_SECONDS
@@ -90,7 +115,8 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", 0))
             if not 0 <= length <= MAX_BODY:
                 raise ValueError
-            data = json.loads(self.rfile.read(length) or b"{}")
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            data = json.loads(raw or "{}")
             if not isinstance(data, dict):
                 raise ValueError
         except ValueError:
@@ -110,9 +136,9 @@ class AgentHandler(Handler):
             STATE.computer = {"id": data.get("id"), "label": data.get("label")}
             STATE.last_seen = time.time()
             STATE.running = False
-            try:
-                command = STATE.commands.get(timeout=POLL_SECONDS)
-            except queue.Empty:
+            STATE.newest_poll = poll = next(STATE.polls)
+            command = STATE.next_command(poll)
+            if command is None:
                 self.reply(200, {})
             else:
                 STATE.running = True
@@ -149,9 +175,13 @@ class ControlHandler(Handler):
         if not STATE.busy.acquire(blocking=False):
             self.reply(200, {"error": "выполняется другая команда"})
             return
+        command_id = next(STATE.ids)
         try:
-            command_id = next(STATE.ids)
-            timeout = int(data.get("timeout", 30))
+            try:
+                timeout = min(max(int(data.get("timeout", 30)), 1), MAX_TIMEOUT)
+            except (TypeError, ValueError):
+                self.reply(200, {"error": "тайм-аут должен быть числом"})
+                return
             code = str(data.get("code", ""))
             slot = [threading.Event(), None]
             STATE.waiting[command_id] = slot
@@ -162,19 +192,97 @@ class ControlHandler(Handler):
                 self.reply(200, slot[1])
             else:
                 # не оставлять команду в очереди, чтобы она не выполнилась позже
-                while not STATE.commands.empty():
-                    STATE.commands.get_nowait()
+                STATE.drop_commands()
+                STATE.running = False
                 self.reply(200, {"error": "компьютер не ответил вовремя"})
         finally:
             STATE.waiting.pop(command_id, None)
             STATE.busy.release()
 
 
-def serve():
+class Server(ThreadingHTTPServer):
+    # в Windows повторное использование адреса позволило бы запустить два моста
+    allow_reuse_address = os.name != "nt"
+    daemon_threads = True
+
+
+def open_servers():
     AgentHandler.token = load_token("agent.token")
     ControlHandler.token = load_token("control.token")
-    control = ThreadingHTTPServer(("127.0.0.1", CONTROL_PORT), ControlHandler)
-    agent = ThreadingHTTPServer(("127.0.0.1", AGENT_PORT), AgentHandler)
+    try:
+        control = Server(("127.0.0.1", CONTROL_PORT), ControlHandler)
+        agent = Server(("127.0.0.1", AGENT_PORT), AgentHandler)
+    except OSError as error:
+        sys.exit(f"Порт занят. Возможно, мост уже запущен в другом окне. ({error})")
+    return control, agent
+
+
+def find_cloudflared():
+    found = shutil.which("cloudflared")
+    if found:
+        return [found]
+    places = [
+        (os.environ.get("ProgramFiles(x86)"), "cloudflared/cloudflared.exe"),
+        (os.environ.get("ProgramFiles"), "cloudflared/cloudflared.exe"),
+        (os.environ.get("LOCALAPPDATA"), "Microsoft/WinGet/Links/cloudflared.exe"),
+    ]
+    for base, tail in places:
+        if base and Path(base, tail).is_file():
+            return [str(Path(base, tail))]
+    return None
+
+
+def game_command(url):
+    return f"wget run {CONNECT_URL} {url} {load_token('agent.token')}"
+
+
+def watch_tunnel(process):
+    url, shown, recent = None, False, []
+    for line in process.stdout:
+        recent = (recent + [line.rstrip()])[-15:]
+        match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
+        if match and match.group(0) != "https://api.trycloudflare.com":
+            url = match.group(0)
+        if url and not shown and "Registered tunnel connection" in line:
+            shown = True
+            command = game_command(url)
+            try:
+                subprocess.run(["clip"], input=command.encode("ascii"), check=True)
+                copied = "Она уже скопирована: в игре нажмите Ctrl+V, затем Enter."
+            except (OSError, subprocess.CalledProcessError):
+                copied = "Скопируйте её и вставьте в игре."
+            print("\n" + "=" * 70)
+            print("КОМАНДА ДЛЯ ИГРОВОГО КОМПЬЮТЕРА (содержит секретный ключ):\n")
+            print(command + "\n")
+            print(copied)
+            print("Не закрывайте это окно. Остановка: Ctrl+C.")
+            print("=" * 70 + "\n", flush=True)
+    log("туннель закрылся")
+    print("Последние сообщения cloudflared:", *recent, sep="\n", flush=True)
+    print("Нажмите Ctrl+C и запустите снова.", flush=True)
+
+
+def start():
+    program = find_cloudflared()
+    if not program:
+        sys.exit("Не найден cloudflared. Установите: winget install --id Cloudflare.cloudflared\n"
+                 "Затем откройте новое окно и запустите снова.")
+    servers = open_servers()
+    print("Запускаю туннель, подождите...", flush=True)
+    process = subprocess.Popen(
+        program + ["tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{AGENT_PORT}"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace",
+    )
+    threading.Thread(target=watch_tunnel, args=(process,), daemon=True).start()
+    try:
+        serve(servers)
+    finally:
+        process.terminate()
+
+
+def serve(servers=None):
+    control, agent = servers or open_servers()
     threading.Thread(target=control.serve_forever, daemon=True).start()
     log(f"мост запущен; в туннель направить только порт {AGENT_PORT}")
     try:
@@ -201,6 +309,7 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("start")
     sub.add_parser("serve")
     sub.add_parser("token")
     sub.add_parser("status")
@@ -210,7 +319,9 @@ def main():
     run.add_argument("-t", "--timeout", type=int, default=30)
     args = parser.parse_args()
 
-    if args.action == "serve":
+    if args.action == "start":
+        start()
+    elif args.action == "serve":
         serve()
     elif args.action == "token":
         print(load_token("agent.token"))
